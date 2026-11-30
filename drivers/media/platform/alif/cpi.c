@@ -1232,7 +1232,15 @@ static int cpi_register_video_device(struct cpi_dev *cpi)
 	q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_READ;
 
 	q->ops = &vb2_video_qops;
-	q->mem_ops = &cpi_sram_memops;
+	/*
+	 * vb2 checks mem_ops against the requested memory type in
+	 * __verify_memory_type() before queue_setup() runs, so the default
+	 * must advertise both MMAP and USERPTR. cpi_queue_setup() then
+	 * selects cpi_sram_memops for MMAP and vb2_vmalloc_memops for
+	 * USERPTR. vb2_vmalloc_memops provides alloc, mmap and get_userptr,
+	 * so it passes verification for either type.
+	 */
+	q->mem_ops = &vb2_vmalloc_memops;
 
 	q->buf_struct_size = sizeof(struct rx_buffer);
 	q->drv_priv = cpi;
