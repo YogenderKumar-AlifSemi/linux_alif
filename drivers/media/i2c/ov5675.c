@@ -41,6 +41,10 @@
 
 /* horizontal-timings from sensor */
 #define OV5675_REG_HTS			0x380c
+#define OV5675_HBLANK_MAX		16383
+/* One HTS count lasts two SCLK cycles: the register is half of mode->hts */
+#define OV5675_HTS_SCLK_PER_COUNT	2
+#define OV5675_HTS_MAX			0xffff
 
 /* Exposure controls from sensor */
 #define OV5675_REG_EXPOSURE		0x3500
@@ -536,6 +540,22 @@ static u64 to_pixels_per_line(u32 hts, u32 f_index)
 	return ppl;
 }
 
+/*
+ * mode->hts is in SCLK cycles, the HTS register in counts of
+ * OV5675_HTS_SCLK_PER_COUNT cycles: 0x02ee (750) for the 1500 of the
+ * 1296x972 mode, which is a line of 3000 pixels.
+ */
+static u32 ov5675_hblank_to_hts(struct ov5675 *ov5675, u32 hblank)
+{
+	u64 line = (u64)ov5675->cur_mode->width + hblank;
+	u64 hts = line * OV5675_SCLK;
+
+	do_div(hts, to_pixel_rate(ov5675->cur_mode->link_freq_index) *
+	       OV5675_HTS_SCLK_PER_COUNT);
+
+	return clamp_t(u64, hts, 1, OV5675_HTS_MAX);
+}
+
 static int ov5675_read_reg(struct ov5675 *ov5675, u16 reg, u16 len, u32 *val)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&ov5675->sd);
@@ -749,6 +769,12 @@ static int ov5675_set_ctrl(struct v4l2_ctrl *ctrl)
 				       10);
 		break;
 
+	case V4L2_CID_HBLANK:
+		ret = ov5675_write_reg(ov5675, OV5675_REG_HTS,
+				       OV5675_REG_VALUE_16BIT,
+				       ov5675_hblank_to_hts(ov5675, ctrl->val));
+		break;
+
 	case V4L2_CID_TEST_PATTERN:
 		ret = ov5675_test_pattern(ov5675, ctrl->val);
 		break;
@@ -809,10 +835,8 @@ static int ov5675_init_controls(struct ov5675 *ov5675)
 	h_blank = to_pixels_per_line(ov5675->cur_mode->hts,
 		  ov5675->cur_mode->link_freq_index) - ov5675->cur_mode->width;
 	ov5675->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &ov5675_ctrl_ops,
-					   V4L2_CID_HBLANK, h_blank, h_blank, 1,
-					   h_blank);
-	if (ov5675->hblank)
-		ov5675->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+					   V4L2_CID_HBLANK, h_blank,
+					   OV5675_HBLANK_MAX, 1, h_blank);
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &ov5675_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  OV5675_ANAL_GAIN_MIN, OV5675_ANAL_GAIN_MAX,
@@ -1053,8 +1077,8 @@ static int ov5675_set_format(struct v4l2_subdev *sd,
 		__v4l2_ctrl_s_ctrl(ov5675->vblank, vblank_def);
 		h_blank = to_pixels_per_line(mode->hts, mode->link_freq_index) -
 			  mode->width;
-		__v4l2_ctrl_modify_range(ov5675->hblank, h_blank, h_blank, 1,
-					 h_blank);
+		__v4l2_ctrl_modify_range(ov5675->hblank, h_blank,
+					 OV5675_HBLANK_MAX, 1, h_blank);
 	}
 
 	mutex_unlock(&ov5675->mutex);

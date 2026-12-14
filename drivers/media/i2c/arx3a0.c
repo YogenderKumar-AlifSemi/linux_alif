@@ -30,6 +30,8 @@
 #define ARX3A0_PIXEL_CLOCK_RATE			(78 * 1000 * 1000)
 #define ARX3A0_PIXEL_CLOCK_MIN			(77 * 1000 * 1000)
 #define ARX3A0_PIXEL_CLOCK_MAX			(80 * 1000 * 1000)
+/* Dual-rate pixel clock: two pixels per clock (160 Mpx/s on 2x 800 Mbps). */
+#define ARX3A0_PIXELS_PER_CLOCK			2
 
 #define ARX3A0_WIDTH_MIN			0u
 #define ARX3A0_WIDTH_MAX			560u
@@ -38,9 +40,11 @@
 
 #define ARX3A0_WIDTH_BLANKING_MIN		572u
 #define ARX3A0_HEIGHT_BLANKING_MIN		38u /* must be even */
+#define ARX3A0_FRAME_LENGTH_MAX			0xffffu
 #define ARX3A0_TOTAL_WIDTH_MIN			560u
 
 /* ARX3A0 registers */
+#define ARX3A0_REG_GROUP_PARAM_HOLD		0x0104
 #define ARX3A0_REG_VT_PIX_CLK_DIV		0x0300
 #define ARX3A0_REG_FRAME_LENGTH_LINES		0x0340
 #define ARX3A0_REG_LINE_LENGTH_PCK		0x0342
@@ -60,6 +64,7 @@
 
 #define ARX3A0_REG_CHIP_ID			0x3000
 #define ARX3A0_REG_COARSE_INTEGRATION_TIME	0x3012
+#define ARX3A0_REG_COARSE_INTEGRATION_TIME_SMIA	0x0202
 #define ARX3A0_REG_EXTRA_DELAY			0x3018
 
 #define ARX3A0_REG_RESET			0x301A
@@ -580,6 +585,7 @@ struct arx3a0_ctrls {
 		struct v4l2_ctrl *vblank;
 	};
 	struct v4l2_ctrl *pixrate;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *analogue_gain;
 	struct v4l2_ctrl *test_pattern;
@@ -830,6 +836,35 @@ static void arx3a0_adj_fmt(struct v4l2_mbus_framefmt *fmt)
 	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 }
 
+/* Caller holds sensor->lock (the control handler lock). */
+static void arx3a0_update_rate_ctrls(struct arx3a0_dev *sensor)
+{
+	if (sensor->ctrls.link_freq)
+		__v4l2_ctrl_s_ctrl(sensor->ctrls.link_freq, 0);
+	if (sensor->ctrls.pixrate)
+		__v4l2_ctrl_s_ctrl_int64(sensor->ctrls.pixrate,
+					 ARX3A0_PIXELS_PER_CLOCK *
+					 ARX3A0_PIXEL_CLOCK_RATE);
+}
+
+/*
+ * HBLANK must report the line length the init table programs, since the
+ * CPI paces the ISP pixel clock from PIXEL_RATE and HBLANK. Update the
+ * cache only; the table registers were just restored.
+ */
+static void arx3a0_sync_hblank_ctrl(struct arx3a0_dev *sensor)
+{
+	struct v4l2_ctrl *hblank = sensor->ctrls.hblank;
+	u32 line = sensor->fmt.code == MEDIA_BUS_FMT_SBGGR8_1X8 ?
+		   ARX3A0_LINE_LENGTH_RAW8 : ARX3A0_LINE_LENGTH_RAW10;
+
+	if (!hblank || line <= sensor->fmt.width)
+		return;
+
+	hblank->val = line - sensor->fmt.width;
+	hblank->cur.val = hblank->val;
+}
+
 static int arx3a0_set_initial_regs(struct arx3a0_dev *sensor)
 {
 	unsigned int cnt;
@@ -856,6 +891,38 @@ static int arx3a0_set_initial_regs(struct arx3a0_dev *sensor)
 	}
 
 	return 0;
+}
+
+static int arx3a0_get_selection(struct v4l2_subdev *sd,
+				struct v4l2_subdev_state *state,
+				struct v4l2_subdev_selection *sel)
+{
+	struct arx3a0_dev *sensor = to_arx3a0_dev(sd);
+	struct v4l2_rect rect = {
+		.left = 0,
+		.top = 0,
+		.width = sensor->fmt.width,
+		.height = sensor->fmt.height,
+	};
+
+	if (sel->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+	if (sel->pad != 0)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_COMPOSE:
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+		sel->r = rect;
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static int arx3a0_get_fmt(struct v4l2_subdev *sd,
@@ -900,9 +967,12 @@ static int arx3a0_set_fmt(struct v4l2_subdev *sd,
 		    sensor->fmt.height != format->format.height) {
 			sensor->fmt = format->format;
 			ret = arx3a0_set_initial_regs(sensor);
-			if (!ret)
+			if (!ret) {
 				arx3a0_sync_frame_length(sensor);
+				arx3a0_sync_hblank_ctrl(sensor);
+			}
 		}
+		arx3a0_update_rate_ctrls(sensor);
 		arx3a0_calc_mode(sensor);
 	}
 
@@ -967,12 +1037,18 @@ static int arx3a0_sync_frame_length(struct arx3a0_dev *sensor)
 static int arx3a0_apply_exposure(struct arx3a0_dev *sensor, u32 lines)
 {
 	u16 max_exp = arx3a0_max_coarse_integration(sensor);
+	int ret;
 
 	if (lines < 1)
 		lines = 1;
 	if (lines > max_exp)
 		lines = max_exp;
-	return arx3a0_write_reg(sensor, ARX3A0_REG_COARSE_INTEGRATION_TIME,
+	ret = arx3a0_write_reg(sensor, ARX3A0_REG_COARSE_INTEGRATION_TIME,
+			       lines);
+	if (ret)
+		return ret;
+	/* SMIA mirror of R0x3012. The init table programs both. */
+	return arx3a0_write_reg(sensor, ARX3A0_REG_COARSE_INTEGRATION_TIME_SMIA,
 				lines);
 }
 
@@ -997,7 +1073,54 @@ static int arx3a0_s_ctrl(struct v4l2_ctrl *ctrl)
 	/* v4l2_ctrl_lock() locks our own mutex */
 
 	switch (ctrl->id) {
-	case V4L2_CID_HBLANK:
+	case V4L2_CID_HBLANK: {
+		/*
+		 * The table frame (0xA47B) times the table line (0x02F8)
+		 * is 32001320 pixel-clocks, just under 2^25. Stretching
+		 * the line and leaving that frame in place overflows the
+		 * timing counter: coarse integration stops and the sensor
+		 * outputs the pedestal (code 42). Shrink the frame by the
+		 * same ratio, and write the frame before the line so the
+		 * product never goes through the overflow value. The frame
+		 * is not raised above the table exposure: that would push
+		 * the product over 2^25 again. Stream on clamps the
+		 * exposure to the frame instead.
+		 */
+		const bool raw8 = sensor->fmt.code == MEDIA_BUS_FMT_SBGGR8_1X8;
+		u16 table_frame = raw8 ? ARX3A0_FRAME_LENGTH_RAW8 :
+				  ARX3A0_FRAME_LENGTH_RAW10;
+		u16 table_line = raw8 ? ARX3A0_LINE_LENGTH_RAW8 :
+				 ARX3A0_LINE_LENGTH_RAW10;
+		u16 line = sensor->fmt.width + ctrl->val;
+		u32 frame = (u32)table_frame * table_line / line;
+		u32 min_frame = sensor->fmt.height + ARX3A0_HEIGHT_BLANKING_MIN;
+
+		if (frame < min_frame)
+			frame = min_frame;
+		if (frame > ARX3A0_FRAME_LENGTH_MAX)
+			frame = ARX3A0_FRAME_LENGTH_MAX;
+
+		ret = arx3a0_write_reg(sensor, ARX3A0_REG_GROUP_PARAM_HOLD, 1);
+		if (!ret)
+			ret = arx3a0_write_reg(sensor, ARX3A0_REG_FRAME_LENGTH_LINES,
+					       frame);
+		if (!ret)
+			ret = arx3a0_write_reg(sensor, ARX3A0_REG_FRAME_LENGTH_MANUF,
+					       frame);
+		if (!ret)
+			ret = arx3a0_write_reg(sensor, ARX3A0_REG_LINE_LENGTH_PCK,
+					       line);
+		if (!ret)
+			ret = arx3a0_write_reg(sensor, ARX3A0_REG_LINE_LENGTH_MANUF,
+					       line);
+		arx3a0_write_reg(sensor, ARX3A0_REG_GROUP_PARAM_HOLD, 0);
+		if (ret)
+			break;
+		sensor->total_width = line;
+		sensor->total_height = frame;
+		arx3a0_limit_exposure_ctrl(sensor);
+		break;
+	}
 	case V4L2_CID_VBLANK:
 		sensor->total_width = sensor->fmt.width +
 			sensor->ctrls.hblank->val;
@@ -1018,6 +1141,10 @@ static int arx3a0_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_TEST_PATTERN:
 		ret = arx3a0_write_reg(sensor, ARX3A0_REG_TEST_PATTERN_MODE,
 				       ctrl->val);
+		break;
+	case V4L2_CID_LINK_FREQ:
+	case V4L2_CID_PIXEL_RATE:
+		/* Read-only; follow the PLL set by arx3a0_set_initial_regs() */
 		break;
 	default:
 		ret = -EINVAL;
@@ -1064,8 +1191,9 @@ static int arx3a0_init_controls(struct arx3a0_dev *sensor)
 						 ARX3A0_ANA_GAIN_DEFAULT);
 
 	ctrls->hblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HBLANK,
-					  ARX3A0_WIDTH_BLANKING_MIN, 4094, 1,
-					  ARX3A0_WIDTH_BLANKING_MIN);
+					  ARX3A0_LINE_LENGTH_RAW8 - ARX3A0_WIDTH_MAX,
+					  4094, 1,
+					  ARX3A0_LINE_LENGTH_RAW10 - ARX3A0_WIDTH_MAX);
 	ctrls->vblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK,
 					  ARX3A0_HEIGHT_BLANKING_MIN, 4094, 2,
 					  ARX3A0_HEIGHT_BLANKING_MIN);
@@ -1073,8 +1201,11 @@ static int arx3a0_init_controls(struct arx3a0_dev *sensor)
 
 	/* Read-only */
 	ctrls->pixrate = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_PIXEL_RATE,
+					   ARX3A0_PIXELS_PER_CLOCK *
 					   ARX3A0_PIXEL_CLOCK_MIN,
+					   ARX3A0_PIXELS_PER_CLOCK *
 					   ARX3A0_PIXEL_CLOCK_MAX, 1,
+					   ARX3A0_PIXELS_PER_CLOCK *
 					   ARX3A0_PIXEL_CLOCK_RATE);
 
 	/* Manual exposure time */
@@ -1088,6 +1219,7 @@ static int arx3a0_init_controls(struct arx3a0_dev *sensor)
 
 	if (link_freq)
 		link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	ctrls->link_freq = link_freq;
 
 	ctrls->test_pattern = v4l2_ctrl_new_std_menu_items(hdl, ops,
 							   V4L2_CID_TEST_PATTERN,
@@ -1379,10 +1511,22 @@ static int arx3a0_s_stream(struct v4l2_subdev *sd, int enable)
 		enable ? 0x01 : 0x00);
 
 	ret = arx3a0_set_stream(sensor, enable);
+	/*
+	 * Return as soon as the sensor is running. Register readback here
+	 * holds off the ISP input formatter, and the first active window
+	 * is only about 10 ms.
+	 */
+	if (!ret && enable) {
+		sensor->streaming = true;
+		mutex_unlock(&sensor->lock);
+		return 0;
+	}
 
 	/* Table geometry, so the next stream-on exposure fits the frame. */
-	if (!ret && !enable)
+	if (!ret && !enable) {
 		arx3a0_restore_table_geometry(sensor);
+		arx3a0_sync_hblank_ctrl(sensor);
+	}
 
 	if (!arx3a0_read_reg(sensor, ARX3A0_MODE_SELECT_REGISTER, &val))
 		dev_dbg(dev, "MODE_SELECT readback = 0x%04x\n", val);
@@ -1417,6 +1561,7 @@ static const struct v4l2_subdev_pad_ops arx3a0_pad_ops = {
 	.enum_frame_size = arx3a0_enum_frame_size,
 	.get_fmt = arx3a0_get_fmt,
 	.set_fmt = arx3a0_set_fmt,
+	.get_selection = arx3a0_get_selection,
 };
 
 static const struct v4l2_subdev_ops arx3a0_subdev_ops = {
