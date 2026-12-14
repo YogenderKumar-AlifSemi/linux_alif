@@ -148,6 +148,8 @@ struct cpi_dev {
 
 	bool is_parallel_interface;
 	bool axi_bus_ep;
+	struct v4l2_fwnode_endpoint isp_out_ep;
+	bool isp_out_ep_parsed;
 	bool is_isp_connected;
 	bool in_pipeline_propagation;
 	bool streaming;

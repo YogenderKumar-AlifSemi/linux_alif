@@ -84,6 +84,11 @@
 #define FIFO_WR_WMARK_SHIFT		8
 
 #define CPI_FIFO_RD_WMARK_DEFAULT	0x8
+/* Lowest RD_WMARK the HWRM recommends (range 4 to 16) */
+#define CPI_FIFO_RD_WMARK_MIN		4
+/* Samples in one 64-bit FIFO entry */
+#define CPI_FIFO_PX_PER_ENTRY_16B	4
+#define CPI_FIFO_PX_PER_ENTRY_8B	8
 #define CPI_FIFO_WR_WMARK_DEFAULT	0x18
 
 #define CPI_BUSY_POLL_USEC	10
@@ -192,30 +197,6 @@ static const struct plat_csi_fmt *cpi_find_mbus_code(u32 mbus_code)
 			return fmt;
 	}
 	return NULL;
-}
-
-/*
- * CPI ISP port is 12-bit. CSI RAW8/RAW10 are presented as 12-bit Bayer of the
- * same pattern (low bits zero). AXI capture keeps the CSI depth.
- */
-static u32 cpi_isp_port_code(u32 sink_code)
-{
-	switch (sink_code) {
-	case MEDIA_BUS_FMT_SBGGR8_1X8:
-	case MEDIA_BUS_FMT_SBGGR10_1X10:
-		return MEDIA_BUS_FMT_SBGGR12_1X12;
-	case MEDIA_BUS_FMT_SGBRG8_1X8:
-	case MEDIA_BUS_FMT_SGBRG10_1X10:
-		return MEDIA_BUS_FMT_SGBRG12_1X12;
-	case MEDIA_BUS_FMT_SGRBG8_1X8:
-	case MEDIA_BUS_FMT_SGRBG10_1X10:
-		return MEDIA_BUS_FMT_SGRBG12_1X12;
-	case MEDIA_BUS_FMT_SRGGB8_1X8:
-	case MEDIA_BUS_FMT_SRGGB10_1X10:
-		return MEDIA_BUS_FMT_SRGGB12_1X12;
-	default:
-		return sink_code;
-	}
 }
 
 static int
@@ -546,13 +527,13 @@ static void cpi_hw_start_video_capture(struct cpi_dev *cpi)
 		writel(cpi->active->dma_addr, cpi->base_addr + CPI_FRAME_ADDR);
 
 	/*
-	 * SNAPSHOT captures one frame and stops. Restart from the stop
-	 * interrupt while streaming. Stream-off must let the current snapshot
-	 * finish: clearing START during the VSYNC wait leaves BUSY set.
+	 * SNAPSHOT captures one frame into AXI SRAM and stops; restart from the
+	 * STOP interrupt while mmap/userptr capture runs. The ISP port is a
+	 * live pixel bus (rkisp1 MI pulls frames); SNAPSHOT there arms one line
+	 * and stalls until STOP, so libcamera hangs in dqbuf with no MI IRQ.
 	 */
 	val = CTRL_START | CTRL_FIFO_CLK_SEL;
-	if (cpi->active ||
-	    (cpi->enabled_pad_mask & BIT_ULL(CPI_PAD_SOURCE_ISP)))
+	if (cpi->active)
 		val |= CTRL_SNAPSHOT;
 	writel(val, cpi->base_addr + CPI_CTRL);
 }
@@ -612,6 +593,82 @@ static int cpi_disable_isp_port(struct cpi_dev *cpi)
 	return 0;
 }
 
+/* ISP port@1 parallel timings from DT (cpi_isp_out → isp_in). */
+static void cpi_apply_isp_out_cfg(struct cpi_dev *cpi, u32 *cfg)
+{
+	const struct v4l2_mbus_config_parallel *conf = NULL;
+
+	if (!cpi->is_isp_connected)
+		return;
+
+	if (cpi->isp_out_ep_parsed &&
+	    cpi->isp_out_ep.bus_type == V4L2_MBUS_PARALLEL)
+		conf = &cpi->isp_out_ep.bus.parallel;
+
+	if (conf) {
+		if (conf->flags & V4L2_MBUS_HSYNC_ACTIVE_LOW)
+			*cfg |= CFG_HSYNC_POL;
+		else
+			*cfg &= ~CFG_HSYNC_POL;
+
+		if (conf->flags & V4L2_MBUS_VSYNC_ACTIVE_LOW)
+			*cfg |= CFG_VSYNC_POL;
+		else
+			*cfg &= ~CFG_VSYNC_POL;
+
+		if (conf->flags & V4L2_MBUS_PCLK_SAMPLE_FALLING)
+			*cfg |= CFG_PCLK_POL;
+		else
+			*cfg &= ~CFG_PCLK_POL;
+	} else {
+		*cfg &= ~CFG_HSYNC_POL;
+		*cfg &= ~CFG_VSYNC_POL;
+		*cfg &= ~CFG_PCLK_POL;
+	}
+
+	/*
+	 * Optional data gate from alif,cpi-vsync-en. The current cameras
+	 * leave it unset: with the ISP port on, the gate drops pixels when
+	 * Pico sees HSYNC without a framed VSYNC.
+	 */
+	if (cpi->vsync_en)
+		*cfg |= CFG_VSYNC_EN;
+	else
+		*cfg &= ~CFG_VSYNC_EN;
+}
+
+/*
+ * The output FIFO is drained in RD_WMARK bursts of 64-bit entries. On the
+ * ISP port a line that is not a whole number of bursts leaves a partial
+ * burst behind, which corrupts every other line (560 px RAW10 = 140
+ * entries, 17.5 bursts at the default watermark of 8).
+ */
+static void cpi_hw_set_fifo_ctrl(struct cpi_dev *cpi, u32 bus_width)
+{
+	u32 rd_wmark = CPI_FIFO_RD_WMARK_DEFAULT;
+	u32 px_per_entry = bus_width > BITS_PER_BYTE ?
+			   CPI_FIFO_PX_PER_ENTRY_16B : CPI_FIFO_PX_PER_ENTRY_8B;
+	u32 wmark;
+	u32 width = cpi->format.fmt.pix.width;
+	u32 entries;
+
+	if (cpi->is_isp_connected && !cpi->axi_bus_ep &&
+	    width && !(width % px_per_entry)) {
+		entries = width / px_per_entry;
+		for (wmark = CPI_FIFO_RD_WMARK_DEFAULT;
+		     wmark >= CPI_FIFO_RD_WMARK_MIN; wmark--) {
+			if (!(entries % wmark)) {
+				rd_wmark = wmark;
+				break;
+			}
+		}
+	}
+
+	writel((CPI_FIFO_WR_WMARK_DEFAULT << FIFO_WR_WMARK_SHIFT) |
+	       (rd_wmark << FIFO_RD_WMARK_SHIFT),
+	       cpi->base_addr + CPI_FIFO_CTRL);
+}
+
 static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 {
 	const struct plat_csi_fmt *csi_fmt = cpi->fmt;
@@ -642,10 +699,6 @@ static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 	if (!ep)
 		dev_dbg(dev, "Endpoint info missing, assuming %s interface\n",
 			is_mipi ? "CSI-2" : "parallel");
-
-	val = (CPI_FIFO_WR_WMARK_DEFAULT << FIFO_WR_WMARK_SHIFT) |
-	      (CPI_FIFO_RD_WMARK_DEFAULT << FIFO_RD_WMARK_SHIFT);
-	writel(val, cpi->base_addr + CPI_FIFO_CTRL);
 
 	val =	(v4l2_fmt->fmt.pix.width & GENMASK(13, 0)) |
 		(((v4l2_fmt->fmt.pix.height - 1) & GENMASK(11, 0)) << 16);
@@ -694,6 +747,8 @@ static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 		break;
 	}
 
+	cpi_hw_set_fifo_ctrl(cpi, bus_width);
+
 	/*
 	 * The ISP port is 12 bits wide, but CSI unpacking follows the sensor.
 	 * ARX3A0 is RAW10, which is IPI16_RAW10 with data mode 16. Forcing
@@ -705,14 +760,29 @@ static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 		 * CSI halt: stall the CSI-2 pixel source while the CPI FIFO is
 		 * full instead of overrunning it and dropping pixels.
 		 */
-		val = CFG_MIPI_CSI | CFG_CSI_HALT_EN | CFG_WAIT_VSYNC;
+		val = CFG_MIPI_CSI;
+		/*
+		 * Stall CSI-2 while the CPI FIFO is full (AXI and/or ISP tap)
+		 * instead of overrunning and dropping pixels.
+		 */
+		val |= CFG_CSI_HALT_EN;
+		/*
+		 * Frame-sync the parallel ISP port from MIPI SOF/EOF.
+		 * Without WAIT_VSYNC the Pico acquire sees HSYNC and MI BYTE
+		 * stays 0.
+		 */
+		val |= CFG_WAIT_VSYNC;
 		val |= ((data_mode & CFG_DATA_MODE_MASK) << CFG_DATA_MODE_MASK_SHIFT) |
 			((data_mask & CFG_DATA_MASK) << CFG_DATA_MASK_SHIFT);
 		if (cpi->version == CPI_VERSION_2) {
 			if (cpi->axi_bus_ep)
 				val |= CFG_AXI_PORT_EN;
-			if (cpi->is_isp_connected)
-				val |= CFG_ISP_PORT_EN;
+			if (cpi->is_isp_connected) {
+				if (cpi->enabled_pad_mask &
+				    BIT_ULL(CPI_PAD_SOURCE_ISP))
+					val |= CFG_ISP_PORT_EN;
+				cpi_apply_isp_out_cfg(cpi, &val);
+			}
 		} else {
 			val |= CFG_AXI_PORT_EN;
 		}
@@ -740,7 +810,9 @@ static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 		val = CFG_ROW_ROUNDUP;
 		if (cpi->version == CPI_VERSION_2) {
 			val = (cpi->axi_bus_ep) ? (CFG_AXI_PORT_EN | val) : val;
-			val = (cpi->is_isp_connected) ? (CFG_ISP_PORT_EN | val) : val;
+			val = (cpi->enabled_pad_mask &
+			       BIT_ULL(CPI_PAD_SOURCE_ISP)) ?
+					(CFG_ISP_PORT_EN | val) : val;
 		}
 		if (conf && conf->flags & V4L2_MBUS_HSYNC_ACTIVE_LOW)
 			val |= CFG_HSYNC_POL;
@@ -1096,9 +1168,12 @@ static int cpi_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		spin_unlock_irq(&cpi->slock);
 	}
 
-	ret = video_device_pipeline_alloc_start(vfd);
-	if (ret < 0)
-		goto error_bounce;
+	/* With an ISP, its pipeline owns the shared pads; a second one fails. */
+	if (!cpi->is_isp_connected) {
+		ret = video_device_pipeline_alloc_start(vfd);
+		if (ret < 0)
+			goto error_bounce;
+	}
 
 	ret = v4l2_subdev_enable_streams(sd, pad, streams_mask);
 	if (ret)
@@ -1106,7 +1181,8 @@ static int cpi_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	return 0;
 error_streaming:
-	video_device_pipeline_stop(vfd);
+	if (!cpi->is_isp_connected)
+		video_device_pipeline_stop(vfd);
 error_bounce:
 	cpi_free_bounce(cpi);
 error_state:
@@ -1133,7 +1209,8 @@ static void cpi_vb2_stop_streaming(struct vb2_queue *q)
 
 	v4l2_subdev_disable_streams(sd, CPI_PAD_SOURCE, streams_mask);
 
-	video_device_pipeline_stop(vfd);
+	if (!cpi->is_isp_connected)
+		video_device_pipeline_stop(vfd);
 
 	spin_lock_irq(&cpi->slock);
 	cpi_return_all_buffers_locked(cpi, VB2_BUF_STATE_ERROR);
@@ -1201,8 +1278,6 @@ static int cpi_subdev_init_state(struct v4l2_subdev *subdev,
 		fmt->width = 1920;
 		fmt->height = 1080;
 		fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
-		if (i == CPI_PAD_SOURCE_ISP)
-			fmt->code = cpi_isp_port_code(fmt->code);
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;
 		fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -1229,12 +1304,10 @@ static int cpi_register_video_device(struct cpi_dev *cpi)
 	int ret;
 
 	/*
-	 * An enabled remote on the output port owns capture. The endpoint
-	 * alone does not: a disabled remote still uses this video device.
+	 * With an ISP on the output port this node is a raw tap: it uses the
+	 * AXI port while the ISP port feeds the ISP, and it is registered on
+	 * the ISP's v4l2_device.
 	 */
-	if (cpi->is_isp_connected)
-		return 0;
-
 	memset(vfd, 0, sizeof(*vfd));
 	strscpy(vfd->name, "alif-cam", sizeof(vfd->name));
 	vfd->fops = &cpi_fops;
@@ -1293,9 +1366,14 @@ static int cpi_register_video_device(struct cpi_dev *cpi)
 		return ret;
 	}
 
+	/*
+	 * Immutable, like the RkISP1 capture links: libcamera disables every
+	 * mutable link when it takes the media device, which would leave this
+	 * node's MUST_CONNECT pad unconnected and fail the pipeline start.
+	 */
 	ret = media_create_pad_link(&cpi->subdev.entity, CPI_PAD_SOURCE,
 				    &vfd->entity, VIDEO_DEV_PAD_SINK_CPI,
-				    MEDIA_LNK_FL_ENABLED);
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
 	if (ret) {
 		dev_err(&cpi->pdev->dev, "Failed to create video pad link: %d\n", ret);
 		goto unreg_video;
@@ -1347,18 +1425,31 @@ static int cpi_get_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		*mbus_fmt = *v4l2_subdev_state_get_format(state, fmt->pad);
-	} else {
-		fmt->format.width = cpi->format.fmt.pix.width;
-		fmt->format.height = cpi->format.fmt.pix.height;
-		fmt->format.code = cpi->fmt->mbus_code;
-		fmt->format.field = cpi->format.fmt.pix.field;
-		fmt->format.colorspace = cpi->format.fmt.pix.colorspace;
-		fmt->format.ycbcr_enc = cpi->format.fmt.pix.ycbcr_enc;
-		fmt->format.quantization = cpi->format.fmt.pix.quantization;
-		fmt->format.xfer_func = cpi->format.fmt.pix.xfer_func;
-		if (fmt->pad == CPI_PAD_SOURCE_ISP)
-			fmt->format.code = cpi_isp_port_code(fmt->format.code);
+		return 0;
 	}
+
+	/*
+	 * ACTIVE formats live in subdev state for link validation; cpi->fmt
+	 * may still reflect probe defaults (e.g. RGB888 / 0x100c).
+	 */
+	if (state) {
+		const struct v4l2_mbus_framefmt *pad_fmt;
+
+		pad_fmt = v4l2_subdev_state_get_format(state, fmt->pad);
+		if (pad_fmt) {
+			*mbus_fmt = *pad_fmt;
+			return 0;
+		}
+	}
+
+	fmt->format.width = cpi->format.fmt.pix.width;
+	fmt->format.height = cpi->format.fmt.pix.height;
+	fmt->format.code = cpi->fmt->mbus_code;
+	fmt->format.field = cpi->format.fmt.pix.field;
+	fmt->format.colorspace = cpi->format.fmt.pix.colorspace;
+	fmt->format.ycbcr_enc = cpi->format.fmt.pix.ycbcr_enc;
+	fmt->format.quantization = cpi->format.fmt.pix.quantization;
+	fmt->format.xfer_func = cpi->format.fmt.pix.xfer_func;
 
 	return 0;
 }
@@ -1464,9 +1555,6 @@ static int cpi_set_fmt(struct v4l2_subdev *sd,
 					if (!src_fmt)
 						continue;
 					*src_fmt = fmt->format;
-					if (i == CPI_PAD_SOURCE_ISP)
-						src_fmt->code =
-							cpi_isp_port_code(src_fmt->code);
 				}
 			}
 		}
@@ -1504,8 +1592,6 @@ static int cpi_set_fmt(struct v4l2_subdev *sd,
 		fmt->format.width = cpi->format.fmt.pix.width;
 		fmt->format.height = cpi->format.fmt.pix.height;
 		fmt->format.code = cpi->fmt->mbus_code;
-		if (fmt->pad == CPI_PAD_SOURCE_ISP)
-			fmt->format.code = cpi_isp_port_code(fmt->format.code);
 		fmt->format.field = cpi->format.fmt.pix.field;
 		fmt->format.colorspace = cpi->format.fmt.pix.colorspace;
 		fmt->format.ycbcr_enc = cpi->format.fmt.pix.ycbcr_enc;
@@ -1554,8 +1640,6 @@ static int cpi_set_fmt(struct v4l2_subdev *sd,
 		if (!src_fmt)
 			continue;
 		*src_fmt = fmt->format;
-		if (i == CPI_PAD_SOURCE_ISP)
-			src_fmt->code = cpi_isp_port_code(src_fmt->code);
 	}
 
 	if (cpi->num_sensors == 0) {
@@ -1645,13 +1729,6 @@ static void cpi_hw_enable(struct cpi_dev *cpi)
 	cpi->streaming = true;
 	cpi_hw_start_video_capture(cpi);
 	spin_unlock_irq(&cpi->slock);
-
-	dev_dbg(&cpi->pdev->dev,
-		"CPI start CTRL=%08x CFG=%08x CMCFG=%08x FCFG=%08x\n",
-		readl(cpi->base_addr + CPI_CTRL),
-		readl(cpi->base_addr + CPI_CFG),
-		readl(cpi->base_addr + CPI_CSI_CMCFG),
-		readl(cpi->base_addr + CPI_VIDEO_FCFG));
 }
 
 static void cpi_hw_disable(struct cpi_dev *cpi)
@@ -1696,6 +1773,10 @@ static int cpi_enable_streams(struct v4l2_subdev *sd,
 	u64 sink_streams;
 	int ret;
 
+	dev_dbg(&cpi->pdev->dev,
+		"enable_streams pad=%u mask=0x%llx (isp=%d axi=%d)\n",
+		pad, streams_mask, cpi->is_isp_connected, cpi->axi_bus_ep);
+
 	if (pad != CPI_PAD_SOURCE && pad != CPI_PAD_SOURCE_ISP)
 		return -EINVAL;
 
@@ -1703,14 +1784,19 @@ static int cpi_enable_streams(struct v4l2_subdev *sd,
 		return -ENOLINK;
 
 	if (!cpi->enabled_pad_mask) {
+		/* cpi_hw_configure() enables the output ports from this mask. */
+		cpi->enabled_pad_mask |= BIT_ULL(pad);
 		ret = cpi_hw_configure(cpi);
-		if (ret)
+		if (ret) {
+			cpi->enabled_pad_mask &= ~BIT_ULL(pad);
 			return ret;
+		}
 
 		sink_streams = v4l2_subdev_state_xlate_streams(state,
 							       pad, CPI_PAD_SINK, &streams_mask);
 		if (!sink_streams) {
 			dev_err(&cpi->pdev->dev, "no sink stream for pad %u\n", pad);
+			cpi->enabled_pad_mask &= ~BIT_ULL(pad);
 			return -EPIPE;
 		}
 
@@ -1719,11 +1805,7 @@ static int cpi_enable_streams(struct v4l2_subdev *sd,
 		 * rising VSYNC, and stop waits for that frame to finish.
 		 * Arm the controller before the sensor streams, so the first
 		 * VSYNC is the one capture is waiting for.
-		 *
-		 * Publish the enabled ISP pad before arming snapshot mode so
-		 * its first stop interrupt can restart the next frame.
 		 */
-		cpi->enabled_pad_mask |= BIT_ULL(pad);
 		cpi_hw_enable(cpi);
 
 		ret = v4l2_subdev_enable_streams(cpi->remote_sd,
@@ -1880,7 +1962,17 @@ static int cpi_subdev_notifier_bound(struct v4l2_async_notifier *notifier,
 
 	cpi->remote_sd = remote_subdev;
 	cpi->remote_pad = pad;
-	return 0;
+
+	/*
+	 * Register the video node here, after remote_sd is set, so that
+	 * VIDIOC_STREAMON cannot reach cpi_enable_streams() before the sensor
+	 * is known. Unlike complete(), which only runs for the root notifier
+	 * (the ISP's when one is connected), bound() runs in both setups.
+	 */
+	if (video_is_registered(&cpi->ve.vdev))
+		return 0;
+
+	return cpi_register_video_device(cpi);
 }
 
 static int cpi_get_sensor_ep_parameters(struct media_entity *start,
@@ -1958,18 +2050,10 @@ static int cpi_subdev_notifier_complete(struct v4l2_async_notifier *notifier)
 		return 0;
 
 	ret = v4l2_device_register_subdev_nodes(&cpi->v4l2_dev);
-	if (ret) {
+	if (ret)
 		dev_err(dev, "register subdev nodes failed: %d\n", ret);
-		return ret;
-	}
 
-	/*
-	 * Only now, after the remote CSI-2/sensor subdev has bound
-	 * (cpi->remote_sd is set), is it safe to expose /dev/videoX
-	 * to userspace: VIDIOC_STREAMON would otherwise be able to run
-	 * before cpi->remote_sd is set, crashing in cpi_enable_streams().
-	 */
-	return cpi_register_video_device(cpi);
+	return ret;
 }
 
 static const struct v4l2_async_notifier_operations cpi_subdev_notifier_ops = {
@@ -2133,9 +2217,6 @@ static inline void cpi_change_buffer(struct cpi_dev *cpi)
 
 	if (cpi->stopping || list_empty(&cpi->fb_list_head)) {
 		cpi->active = NULL;
-		if (!cpi->stopping && cpi->streaming &&
-		    (cpi->enabled_pad_mask & BIT_ULL(CPI_PAD_SOURCE_ISP)))
-			cpi_hw_start_video_capture(cpi);
 	} else {
 		cpi->active = list_entry(cpi->fb_list_head.next, struct rx_buffer, list);
 		cpi_hw_setup_buffer(cpi);
@@ -2259,6 +2340,7 @@ static int cpi_isp_present(struct cpi_dev *cpi)
 	struct device_node *remote_np;
 
 	cpi->is_isp_connected = false;
+	cpi->isp_out_ep_parsed = false;
 
 	/*
 	 * Look up the output endpoint even when its remote is disabled.
@@ -2269,6 +2351,9 @@ static int cpi_isp_present(struct cpi_dev *cpi)
 					     FWNODE_GRAPH_DEVICE_DISABLED);
 	if (!ep)
 		return 0;
+
+	if (!v4l2_fwnode_endpoint_parse(ep, &cpi->isp_out_ep))
+		cpi->isp_out_ep_parsed = true;
 
 	remote = fwnode_graph_get_remote_endpoint(ep);
 	fwnode_handle_put(ep);
@@ -2503,8 +2588,10 @@ static void cpi_remove(struct platform_device *pdev)
 		v4l2_device_unregister(&cpi->v4l2_dev);
 		media_device_unregister(&cpi->media_dev);
 		media_device_cleanup(&cpi->media_dev);
-		vb2_queue_release(&cpi->vb_queue);
 	}
+
+	if (cpi->vb_queue.ops)
+		vb2_queue_release(&cpi->vb_queue);
 
 	cpi_free_bounce(cpi);
 }

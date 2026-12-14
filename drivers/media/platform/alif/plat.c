@@ -149,6 +149,69 @@ static int set_format_to_entity(struct media_entity *entity,
 	return 0;
 }
 
+/* True if @entity can be reached from @start through enabled links. */
+static bool is_downstream(struct media_entity *start, struct media_entity *entity)
+{
+	struct media_entity *ents[ALIF_MAX_PIPELINE_PROCS + 8] = { start };
+	int n = 1;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		struct media_link *link;
+
+		for_each_media_entity_data_link(ents[i], link) {
+			struct media_entity *sink = link->sink->entity;
+			int j;
+
+			if (!(link->flags & MEDIA_LNK_FL_ENABLED) ||
+			    link->source->entity != ents[i])
+				continue;
+			if (sink == entity)
+				return true;
+			for (j = 0; j < n; j++)
+				if (ents[j] == sink)
+					break;
+			if (j == n && n < ARRAY_SIZE(ents))
+				ents[n++] = sink;
+		}
+	}
+
+	return false;
+}
+
+/* Sink pad of @entity that @start feeds directly, or NULL. */
+static struct media_pad *direct_sink_pad(struct media_entity *start,
+					 struct media_entity *entity)
+{
+	struct media_link *link;
+
+	for_each_media_entity_data_link(start, link) {
+		if ((link->flags & MEDIA_LNK_FL_ENABLED) &&
+		    link->source->entity == start &&
+		    link->sink->entity == entity)
+			return link->sink;
+	}
+
+	return NULL;
+}
+
+static bool pad_format_matches(struct v4l2_subdev *sd, int pad, u32 which,
+			       struct v4l2_subdev_state *state,
+			       const struct v4l2_mbus_framefmt *mbus)
+{
+	struct v4l2_subdev_format cur = { .which = which, .pad = pad };
+	int ret;
+
+	if (which == V4L2_SUBDEV_FORMAT_ACTIVE)
+		ret = v4l2_subdev_call_state_active(sd, pad, get_fmt, &cur);
+	else
+		ret = v4l2_subdev_call(sd, pad, get_fmt, state, &cur);
+
+	return !ret && cur.format.width == mbus->width &&
+	       cur.format.height == mbus->height &&
+	       cur.format.code == mbus->code;
+}
+
 /**
  * pipeline_set_format - Propagate format through entire media pipeline
  * @sd: Starting subdev (typically CPI)
@@ -156,7 +219,11 @@ static int set_format_to_entity(struct media_entity *entity,
  * @fmt: Format to propagate
  *
  * This function walks the media graph starting from sensors and propagates
- * the format forward through all entities in the pipeline.
+ * the format forward through the entities between the sensor and @sd.
+ *
+ * Entities downstream of @sd (an ISP and its resizers) are owned by their own
+ * user. Only the input pad that @sd feeds follows the new format, and only
+ * when it differs; the output pads and everything after them are left alone.
  *
  * Returns 0 on success, negative error code on failure.
  */
@@ -245,6 +312,26 @@ int pipeline_set_format(struct v4l2_subdev *sd,
 
 	fmt->format = sensor_fmt;
 	for (i = 0; i < nprocs; i++) {
+		if (is_downstream(start, procs[i])) {
+			struct media_pad *in = direct_sink_pad(start, procs[i]);
+			struct v4l2_subdev *down_sd;
+
+			if (!in)
+				continue;
+
+			down_sd = media_entity_to_v4l2_subdev(procs[i]);
+			if (pad_format_matches(down_sd, in->index, fmt->which,
+					       state, &sensor_fmt))
+				continue;
+
+			ret = apply_pad_format(down_sd, in->index, fmt,
+					       &sensor_fmt, state, dev);
+			if (ret)
+				return ret;
+
+			continue;
+		}
+
 		ret = set_format_to_entity(procs[i], fmt, &requested,
 					   state, dev);
 		if (ret) {
@@ -257,6 +344,12 @@ int pipeline_set_format(struct v4l2_subdev *sd,
 			procs[i]->name, fmt->format.width,
 			fmt->format.height, fmt->format.code);
 	}
+
+	/*
+	 * Downstream entities can answer with their previous crop. The
+	 * format the sensor accepted is what the CPI must program.
+	 */
+	fmt->format = sensor_fmt;
 
 	dev_dbg(dev, "Format propagation complete: %ux%u code:0x%x\n",
 		fmt->format.width, fmt->format.height, fmt->format.code);
