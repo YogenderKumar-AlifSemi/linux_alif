@@ -133,7 +133,6 @@ struct cpi_dev {
 
 	bool code_10_on_8;
 	bool msb;
-	bool pclk_active;
 	/*
 	 * Capture data only when both VSYNC & HSYNC are high
 	 */

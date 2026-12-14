@@ -732,9 +732,8 @@ static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 	} else {
 		conf = ep ? &ep->bus.parallel : NULL;
 
-		if (conf && conf->flags & (V4L2_MBUS_PCLK_SAMPLE_FALLING |
-				   V4L2_MBUS_PCLK_SAMPLE_DUALEDGE)) {
-			dev_err(dev, "only rising-edge sampling of data is supported\n");
+		if (conf && conf->flags & V4L2_MBUS_PCLK_SAMPLE_DUALEDGE) {
+			dev_err(dev, "dual-edge pixel clock sampling is not supported\n");
 			return -EOPNOTSUPP;
 		}
 
@@ -763,10 +762,10 @@ static int cpi_hw_set_geometry(struct cpi_dev *cpi)
 		else
 			val &= ~CFG_MSB;
 
-		if (cpi->pclk_active)
-			val &= ~CFG_PCLK_POL;
-		else
+		if (conf && conf->flags & V4L2_MBUS_PCLK_SAMPLE_FALLING)
 			val |= CFG_PCLK_POL;
+		else
+			val &= ~CFG_PCLK_POL;
 
 		if (cpi->vsync_en)
 			val |= CFG_VSYNC_EN;
@@ -1990,7 +1989,6 @@ static int cpi_subdev_parse_dt(struct cpi_dev *cpi)
 
 	cpi->code_10_on_8 = of_property_read_bool(of_node, "alif,cpi-code-10-on-8");
 	cpi->msb = of_property_read_bool(of_node, "alif,cpi-msb-first");
-	cpi->pclk_active = of_property_read_bool(of_node, "alif,cpi-pclk-active-high");
 	cpi->vsync_en = of_property_read_bool(of_node, "alif,cpi-vsync-en");
 	cpi->wait_vsync_event = of_property_read_bool(of_node, "alif,cpi-wait-vsync");
 

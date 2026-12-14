@@ -48,7 +48,6 @@
 &cpi {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_cam8>;
-	alif,cpi-pclk-active-high;
 	alif,cpi-wait-vsync;
 	status = CPI_STATUS;
 
@@ -61,6 +60,9 @@
 			cpi_ep_in: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_PARALLEL>;
 				bus-width = <8>;
+				hsync-active = <1>;
+				vsync-active = <1>;
+				pclk-sample = <1>;
 				remote-endpoint = <&mt9m114_ep>;
 			};
 		};
