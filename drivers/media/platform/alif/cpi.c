@@ -24,9 +24,11 @@
 #include <linux/of_fdt.h>
 #include <linux/libfdt.h>
 #include <linux/property.h>
+#include <linux/units.h>
 #include <linux/videodev2.h>
 #include <media/media-entity.h>
 #include <media/v4l2-common.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-mc.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
@@ -1454,6 +1456,118 @@ static int cpi_get_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
 	return 0;
 }
 
+/*
+ * RAW bypass has no line buffer, so a memory stall drops pixels. Cap the
+ * pixel clock into the ISP, and pace the sensor line length (HBLANK) so the
+ * average rate stays under it with a 15% margin.
+ *
+ * The cap is not a CPI limit (the HWRM allows a higher pixel clock). It is
+ * the highest rate at which the ISP RAW write to the frame buffer kept up
+ * on the DevKit; above it RAW lines corrupt.
+ */
+#define CPI_ISP_PIXCLK_MAX_HZ	35000000ULL
+#define CPI_ISP_PACING_MARGIN_PCT	115
+#define CPI_PERCENT			100
+/* Alif IPI timing wants 20% above the CSI-2 pixel rate */
+#define CPI_LINK_PIXCLK_MARGIN_PCT	120
+/* Pixel clock candidates tried per target in cpi_pixclk_round_up() */
+#define CPI_PIXCLK_ROUND_STEPS		16
+/* One RAW sample takes two bytes in memory */
+#define CPI_RAW_BYTES_PER_PIXEL		2
+
+/*
+ * Pixel clock in Hz that paces the sensor into the ISP, or 0 if the sensor
+ * lacks the controls. If the average rate would exceed the cap, HBLANK is
+ * raised so a clock at the cap finishes each line with a margin. Only the
+ * standard PIXEL_RATE (or link_pixel_rate) and a writable HBLANK are used.
+ */
+static u64 cpi_paced_pixclk(struct cpi_dev *cpi, struct v4l2_subdev *sensor_sd,
+			    u64 link_pixel_rate)
+{
+	struct v4l2_ctrl_handler *hdl = sensor_sd->ctrl_handler;
+	struct device *dev = &cpi->pdev->dev;
+	u32 width = cpi->format.fmt.pix.width;
+	struct v4l2_ctrl *ctrl;
+	s64 pixel_rate;
+	s32 hblank;
+	u64 line;
+
+	if (!hdl || !width)
+		return 0;
+
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_PIXEL_RATE);
+	pixel_rate = ctrl ? v4l2_ctrl_g_ctrl_int64(ctrl) : link_pixel_rate;
+
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_HBLANK);
+	if (!ctrl)
+		return 0;
+	hblank = v4l2_ctrl_g_ctrl(ctrl);
+
+	if (pixel_rate <= 0 || hblank < 0)
+		return 0;
+
+	line = (u64)width + hblank;
+	if (div64_u64((u64)width * pixel_rate + line - 1, line) >
+		CPI_ISP_PIXCLK_MAX_HZ &&
+	    !(ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY)) {
+		u64 min_line = div64_u64((u64)width * pixel_rate *
+					 CPI_ISP_PACING_MARGIN_PCT +
+					 CPI_ISP_PIXCLK_MAX_HZ * CPI_PERCENT - 1,
+					 CPI_ISP_PIXCLK_MAX_HZ * CPI_PERCENT);
+		s32 min_hblank = min_line > width ? min_line - width : 0;
+
+		if (min_hblank > hblank) {
+			s32 raised = min_t(s64, min_hblank, ctrl->maximum);
+
+			if (raised <= hblank) {
+				dev_warn(dev,
+					 "CPI ISP pacing: HBLANK max %lld, need %d to stay within %llu Hz\n",
+					 ctrl->maximum, min_hblank,
+					 CPI_ISP_PIXCLK_MAX_HZ);
+			} else {
+				int err = v4l2_ctrl_s_ctrl(ctrl, raised);
+
+				if (err)
+					dev_warn(dev,
+						 "CPI ISP pacing: failed to raise HBLANK to %d: %d\n",
+						 raised, err);
+				else
+					hblank = raised;
+			}
+		}
+	}
+
+	return div64_u64((u64)width * pixel_rate + (u64)(width + hblank) - 1,
+			 (u64)(width + hblank));
+}
+
+/*
+ * The divider rounds to the closest step, so clk_set_rate(target) can land
+ * below the rate needed. Return the fastest step that is at least the target
+ * and, when the target is within the cap, not above it. A faster clock
+ * drains the FIFO sooner; above the cap the RAW write corrupts lines.
+ */
+static u64 cpi_pixclk_round_up(struct cpi_dev *cpi, u64 target)
+{
+	u64 req, best = 0;
+	u64 step = max_t(u64, div_u64(target, CPI_PIXCLK_ROUND_STEPS), 1);
+	u64 limit = target > CPI_ISP_PIXCLK_MAX_HZ ? target * 2 :
+						       CPI_ISP_PIXCLK_MAX_HZ;
+
+	for (req = target; req <= limit; req += step) {
+		long rate = clk_round_rate(cpi->pix_clk, req);
+
+		if (rate <= 0 || (u64)rate < target)
+			continue;
+		if (target <= CPI_ISP_PIXCLK_MAX_HZ &&
+		    (u64)rate > CPI_ISP_PIXCLK_MAX_HZ)
+			continue;
+		best = max_t(u64, best, rate);
+	}
+
+	return best ? best : target;
+}
+
 static int cpi_set_pixclk(struct cpi_dev *cpi, u64 pix_clk, bool enable)
 {
 	int ret = 0;
@@ -1468,6 +1582,19 @@ static int cpi_set_pixclk(struct cpi_dev *cpi, u64 pix_clk, bool enable)
 		}
 		return 0;
 	}
+
+	if (pix_clk)
+		pix_clk = cpi_pixclk_round_up(cpi, pix_clk);
+
+	if (cpi->pix_clk_enabled && clk_get_rate(cpi->pix_clk) == pix_clk)
+		return 0;
+
+	if (pix_clk > CPI_ISP_PIXCLK_MAX_HZ)
+		dev_warn(&cpi->pdev->dev,
+			 "CPI ISP pixel clock %llu Hz exceeds %llu Hz; RAW write %llu MB/s may corrupt\n",
+			 pix_clk, CPI_ISP_PIXCLK_MAX_HZ,
+			 div64_u64(pix_clk * CPI_RAW_BYTES_PER_PIXEL,
+				   HZ_PER_MHZ));
 
 	/* Re-enable with the new rate: disable first to keep refcount balanced */
 	if (cpi->pix_clk_enabled)
@@ -1493,6 +1620,67 @@ static int cpi_set_pixclk(struct cpi_dev *cpi, u64 pix_clk, bool enable)
 
 	cpi->pix_clk_enabled = true;
 	return 0;
+}
+
+static int cpi_get_sensor_ep_parameters(struct media_entity *start,
+					struct plat_csi_sensor_info *sensor,
+					int max_sensors);
+
+static int cpi_ensure_sensor_pixclk(struct cpi_dev *cpi)
+{
+	u64 link_pix_clk = 0;
+	u64 paced_pix_clk = 0;
+	int i;
+
+	if (!cpi->fmt || !cpi->pix_clk)
+		return 0;
+
+	if (cpi->num_sensors == 0) {
+		int sf = cpi_get_sensor_ep_parameters(&cpi->subdev.entity,
+						      cpi->sensor,
+						      ALIF_MAX_CSI_SENSORS);
+
+		if (sf > 0)
+			cpi->num_sensors = sf;
+	}
+
+	if (cpi->num_sensors == 0)
+		return 0;
+
+	if (cpi->sensor[0].cmos_ep_config.bus_type != V4L2_MBUS_CSI2_DPHY)
+		return 0;
+
+	for (i = 0; i < cpi->num_sensors; i++) {
+		struct v4l2_fwnode_endpoint *ep = &cpi->sensor[i].cmos_ep_config;
+		struct v4l2_subdev *sensor_sd = cpi->sensor[i].subdev;
+		unsigned int lanes, depth;
+		u64 link_freq;
+
+		if (!sensor_sd)
+			continue;
+
+		lanes = ep->bus.mipi_csi2.num_data_lanes;
+		depth = cpi->fmt->depth;
+		link_freq = v4l2_get_link_freq(sensor_sd->ctrl_handler,
+					       depth, lanes * 2);
+		link_freq = div_u64((link_freq << 1) * lanes, depth);
+		link_pix_clk = max(link_pix_clk, link_freq);
+		paced_pix_clk = max(paced_pix_clk,
+				    cpi_paced_pixclk(cpi, sensor_sd, link_freq));
+	}
+
+	if (!link_pix_clk) {
+		dev_warn(&cpi->pdev->dev,
+			 "ISP stream: no link frequency for pixel clock\n");
+		return 0;
+	}
+
+	link_pix_clk = div64_u64(link_pix_clk * CPI_LINK_PIXCLK_MARGIN_PCT,
+				 CPI_PERCENT);
+	if (paced_pix_clk && paced_pix_clk < link_pix_clk)
+		link_pix_clk = paced_pix_clk;
+
+	return cpi_set_pixclk(cpi, link_pix_clk, true);
 }
 
 static void cpi_try_fmt(struct cpi_dev *cpi, struct v4l2_mbus_framefmt *fmt)
@@ -1539,7 +1727,6 @@ static int cpi_set_fmt(struct v4l2_subdev *sd,
 	struct v4l2_mbus_framefmt *src_fmt;
 	const struct plat_csi_fmt *plat_csi;
 	struct v4l2_subdev_format upstream_fmt;
-	u64 max_pix_clk = 0;
 	int ret = 0;
 	int i;
 
@@ -1561,7 +1748,7 @@ static int cpi_set_fmt(struct v4l2_subdev *sd,
 		return 0;
 	}
 
-	if (fmt->pad == CPI_PAD_SINK && cpi->remote_sd) {
+	if (fmt->pad == CPI_PAD_SINK) {
 		/*
 		 * If already in pipeline propagation, skip propagation
 		 * but continue to update local format with negotiated values
@@ -1642,38 +1829,10 @@ static int cpi_set_fmt(struct v4l2_subdev *sd,
 		*src_fmt = fmt->format;
 	}
 
-	if (cpi->num_sensors == 0) {
-		int sf = cpi_get_sensor_ep_parameters(&cpi->subdev.entity,
-					cpi->sensor,
-					ALIF_MAX_CSI_SENSORS);
-
-		if (sf > 0)
-			cpi->num_sensors = sf;
-	}
-
-	if (cpi->num_sensors > 0 && cpi->sensor[0].cmos_ep_config.bus_type == V4L2_MBUS_CSI2_DPHY) {
-		for (i = 0; i < cpi->num_sensors; i++) {
-			struct v4l2_fwnode_endpoint *ep = &cpi->sensor[i].cmos_ep_config;
-			struct v4l2_subdev *sensor_sd = cpi->sensor[i].subdev;
-			u64 link_freq = 0;
-
-			{
-				struct v4l2_ctrl_handler *hdl = sensor_sd->ctrl_handler;
-				unsigned int lanes = ep->bus.mipi_csi2.num_data_lanes;
-				unsigned int depth = plat_csi->depth;
-
-				link_freq = v4l2_get_link_freq(hdl, depth, lanes * 2);
-				link_freq = div_u64((link_freq << 1) * lanes, depth);
-			}
-			max_pix_clk = (max_pix_clk < link_freq) ? link_freq :
-				max_pix_clk;
-		}
-		max_pix_clk = div64_u64(max_pix_clk * 12, 10);
-		ret = cpi_set_pixclk(cpi, max_pix_clk, true);
-		if (ret) {
-			dev_err(&cpi->pdev->dev, "Failed to enable pixel clock\n");
-			return ret;
-		}
+	ret = cpi_ensure_sensor_pixclk(cpi);
+	if (ret) {
+		dev_err(&cpi->pdev->dev, "Failed to enable pixel clock\n");
+		return ret;
 	}
 
 	return 0;
@@ -1801,15 +1960,22 @@ static int cpi_enable_streams(struct v4l2_subdev *sd,
 		}
 
 		/*
-		 * CAM_CFG WAIT_VSYNC (reset 1) keeps CAM_CTRL BUSY until a
-		 * rising VSYNC, and stop waits for that frame to finish.
-		 * Arm the controller before the sensor streams, so the first
-		 * VSYNC is the one capture is waiting for.
+		 * With an ISP, raise HBLANK and program the paced clock, arm
+		 * CPI with WAIT_VSYNC, and only then leave standby, so the
+		 * first VSYNC is the first pixel clock the ISP samples.
 		 */
-		cpi_hw_enable(cpi);
+		if (pad == CPI_PAD_SOURCE_ISP || cpi->is_isp_connected) {
+			ret = cpi_ensure_sensor_pixclk(cpi);
+			if (ret && pad == CPI_PAD_SOURCE_ISP) {
+				cpi->enabled_pad_mask &= ~BIT_ULL(pad);
+				return ret;
+			}
+		}
 
+		cpi_hw_enable(cpi);
 		ret = v4l2_subdev_enable_streams(cpi->remote_sd,
-						 cpi->remote_pad, sink_streams);
+						 cpi->remote_pad,
+						 sink_streams);
 		if (ret) {
 			cpi->enabled_pad_mask &= ~BIT_ULL(pad);
 			cpi_hw_disable(cpi);
