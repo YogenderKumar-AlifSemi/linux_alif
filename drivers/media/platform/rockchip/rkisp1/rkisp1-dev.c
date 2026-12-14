@@ -280,6 +280,7 @@ static int rkisp1_subdev_notifier_register(struct rkisp1_device *rkisp1)
 			rk_asd->lanes = vep.bus.mipi_csi2.num_data_lanes;
 		} else {
 			rk_asd->mbus_flags = vep.bus.parallel.flags;
+			rk_asd->bus_width = vep.bus.parallel.bus_width;
 		}
 
 		dev_dbg(rkisp1->dev, "registered ep id %d, bus type %u, %u lanes\n",

@@ -20,6 +20,44 @@
 
 #include "rkisp1-common.h"
 
+/* Sample width of the ISP input formats, in bits */
+#define RKISP1_ISP_BUS_WIDTH_8B		8
+#define RKISP1_ISP_BUS_WIDTH_10B	10
+#define RKISP1_ISP_BUS_WIDTH_12B	12
+
+/*
+ * ISP8000Pico ACQ_PROP input_selection plus, for a sample narrower than the
+ * parallel port (bus-width of the ISP endpoint), the pin_mapping.
+ */
+static u32 rkisp1_acq_prop_pico(struct rkisp1_device *rkisp1, u8 sink_bw)
+{
+	struct v4l2_async_connection *asc = NULL;
+	const struct rkisp1_sensor_async *asd = NULL;
+	u32 pin_map = 0;
+	bool wide;
+
+	if (rkisp1->source)
+		asc = v4l2_async_connection_unique(rkisp1->source);
+	if (asc)
+		asd = container_of(asc, struct rkisp1_sensor_async, asd);
+	wide = asd && asd->bus_width > sink_bw;
+
+	switch (sink_bw) {
+	case RKISP1_ISP_BUS_WIDTH_8B:
+		if (wide)
+			pin_map = RKISP1_PICO_ACQ_PIN_MAP_8B_LOW_ON_12B;
+		return RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_8B_ZERO |
+		       RKISP1_CIF_ISP_ACQ_PROP_PIN_MAP(pin_map);
+	case RKISP1_ISP_BUS_WIDTH_10B:
+		if (wide)
+			pin_map = RKISP1_PICO_ACQ_PIN_MAP_10B_ON_12B;
+		return RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_10B_ZERO |
+		       RKISP1_CIF_ISP_ACQ_PROP_PIN_MAP(pin_map);
+	default:
+		return RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_12B;
+	}
+}
+
 static void rkisp1_pico_isp_irq_arm(struct rkisp1_device *rkisp1);
 
 #define RKISP1_DEF_SINK_PAD_FMT MEDIA_BUS_FMT_SRGGB10_1X10
@@ -237,11 +275,11 @@ static void rkisp1_pico_config_tpg(struct rkisp1_isp *isp,
 	vtot = height + RKISP1_PICO_TPG_FP_V + RKISP1_PICO_TPG_BP_V +
 	       RKISP1_PICO_TPG_VS_W;
 
-	switch (fmt ? fmt->bus_width : 12) {
-	case 8:
+	switch (fmt ? fmt->bus_width : RKISP1_ISP_BUS_WIDTH_12B) {
+	case RKISP1_ISP_BUS_WIDTH_8B:
 		depth = 0;
 		break;
-	case 10:
+	case RKISP1_ISP_BUS_WIDTH_10B:
 		depth = 1;
 		break;
 	default:
@@ -367,20 +405,25 @@ static int rkisp1_config_isp(struct rkisp1_isp *isp,
 		if (mbus_flags & V4L2_MBUS_PCLK_SAMPLE_RISING)
 			acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_POS_EDGE;
 
-		switch (sink_fmt->bus_width) {
-		case 8:
-			acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_8B_ZERO;
-			break;
-		case 10:
-			acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_10B_ZERO;
-			break;
-		case 12:
-			acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_12B;
-			break;
-		default:
-			dev_err(rkisp1->dev, "Invalid bus width %u\n",
-				sink_fmt->bus_width);
-			return -EINVAL;
+		if (rkisp1_is_pico(rkisp1)) {
+			acq_prop |= rkisp1_acq_prop_pico(rkisp1,
+							 sink_fmt->bus_width);
+		} else {
+			switch (sink_fmt->bus_width) {
+			case RKISP1_ISP_BUS_WIDTH_8B:
+				acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_8B_ZERO;
+				break;
+			case RKISP1_ISP_BUS_WIDTH_10B:
+				acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_10B_ZERO;
+				break;
+			case RKISP1_ISP_BUS_WIDTH_12B:
+				acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_IN_SEL_12B;
+				break;
+			default:
+				dev_err(rkisp1->dev, "Invalid bus width %u\n",
+					sink_fmt->bus_width);
+				return -EINVAL;
+			}
 		}
 	}
 
@@ -759,8 +802,6 @@ static int rkisp1_isp_init_state(struct v4l2_subdev *sd,
 	sink_fmt->height = RKISP1_DEFAULT_HEIGHT;
 	sink_fmt->field = V4L2_FIELD_NONE;
 	sink_fmt->code = RKISP1_DEF_SINK_PAD_FMT;
-	if (rkisp1_is_pico(to_rkisp1_isp(sd)->rkisp1))
-		sink_fmt->code = MEDIA_BUS_FMT_SBGGR12_1X12;
 	sink_fmt->colorspace = V4L2_COLORSPACE_RAW;
 	sink_fmt->xfer_func = V4L2_XFER_FUNC_NONE;
 	sink_fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -1228,18 +1269,6 @@ static int rkisp1_isp_s_stream(struct v4l2_subdev *sd, int enable)
 		if (ret) {
 			rkisp1_isp_stop(isp);
 			goto out_unlock;
-		}
-
-		if (rkisp1_is_pico(rkisp1)) {
-			usleep_range(RKISP1_PICO_TPG_STATUS_DELAY_US,
-				     RKISP1_PICO_TPG_STATUS_DELAY_US + 1000);
-			dev_dbg(rkisp1->dev,
-				"Pico live CTRL %08x ACQ_PROP %08x MI_RIS %08x ISP_RIS %08x ISP_ERR %08x\n",
-				rkisp1_read(rkisp1, RKISP1_CIF_ISP_CTRL),
-				rkisp1_read(rkisp1, RKISP1_CIF_ISP_ACQ_PROP),
-				rkisp1_read(rkisp1, RKISP1_CIF_MI_RIS),
-				rkisp1_read(rkisp1, RKISP1_CIF_ISP_RIS),
-				rkisp1_read(rkisp1, RKISP1_CIF_ISP_ERR));
 		}
 	}
 

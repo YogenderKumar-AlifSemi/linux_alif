@@ -36,6 +36,11 @@
 #define RKISP1_MP_DEV_NAME	RKISP1_DRIVER_NAME "_mainpath"
 
 #define RKISP1_MIN_BUFFERS_NEEDED 3
+/*
+ * vb2 allocates one more buffer than this. The ISP8000Pico MI frame buffers
+ * come from a small reserved pool, so queueing starts with a single buffer.
+ */
+#define RKISP1_PICO_MIN_BUFFERS_NEEDED 1
 
 enum rkisp1_plane {
 	RKISP1_PLANE_Y	= 0,
@@ -50,6 +55,8 @@ enum rkisp1_plane {
  * @yc_swap: if y and cb/cr swapped, for yuv
  * @byte_swap: if byte pairs are swapped, for raw
  * @write_format: defines how YCbCr self picture data is written to memory
+ * @pico_write_format: write_format for the ISP8000Pico when it differs from
+ *	@write_format; zero means the same value
  * @output_format: defines the output format (RKISP1_CIF_MI_INIT_MP_OUTPUT_* for
  *	the main path and RKISP1_MI_CTRL_SP_OUTPUT_* for the self path)
  * @mbus: the mbus code on the src resizer pad that matches the pixel format
@@ -60,6 +67,7 @@ struct rkisp1_capture_fmt_cfg {
 	u32 yc_swap : 1;
 	u32 byte_swap : 1;
 	u32 write_format;
+	u32 pico_write_format;
 	u32 output_format;
 	u32 mbus;
 };
@@ -228,24 +236,28 @@ static const struct rkisp1_capture_fmt_cfg rkisp1_mp_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_SRGGB10,
 		.byte_swap = 1,
 		.write_format = RKISP1_MI_CTRL_MP_WRITE_RAW12,
+		.pico_write_format = RKISP1_MI_CTRL_MP_WRITE_RAW10,
 		.output_format = RKISP1_CIF_MI_INIT_MP_OUTPUT_RAW10,
 		.mbus = MEDIA_BUS_FMT_SRGGB10_1X10,
 	}, {
 		.fourcc = V4L2_PIX_FMT_SGRBG10,
 		.byte_swap = 1,
 		.write_format = RKISP1_MI_CTRL_MP_WRITE_RAW12,
+		.pico_write_format = RKISP1_MI_CTRL_MP_WRITE_RAW10,
 		.output_format = RKISP1_CIF_MI_INIT_MP_OUTPUT_RAW10,
 		.mbus = MEDIA_BUS_FMT_SGRBG10_1X10,
 	}, {
 		.fourcc = V4L2_PIX_FMT_SGBRG10,
 		.byte_swap = 1,
 		.write_format = RKISP1_MI_CTRL_MP_WRITE_RAW12,
+		.pico_write_format = RKISP1_MI_CTRL_MP_WRITE_RAW10,
 		.output_format = RKISP1_CIF_MI_INIT_MP_OUTPUT_RAW10,
 		.mbus = MEDIA_BUS_FMT_SGBRG10_1X10,
 	}, {
 		.fourcc = V4L2_PIX_FMT_SBGGR10,
 		.byte_swap = 1,
 		.write_format = RKISP1_MI_CTRL_MP_WRITE_RAW12,
+		.pico_write_format = RKISP1_MI_CTRL_MP_WRITE_RAW10,
 		.output_format = RKISP1_CIF_MI_INIT_MP_OUTPUT_RAW10,
 		.mbus = MEDIA_BUS_FMT_SBGGR10_1X10,
 	}, {
@@ -519,7 +531,16 @@ static void rkisp1_mp_config(struct rkisp1_capture *cap)
 	 * ISP8000 MAIN_STRIDE feature.
 	 */
 	if (rkisp1_has_feature(rkisp1, MAIN_STRIDE) || rkisp1_is_pico(rkisp1)) {
-		rkisp1_write(rkisp1, RKISP1_CIF_MI_MP_Y_LLENGTH, cap->stride);
+		u32 y_llength = cap->stride;
+
+		/*
+		 * The Pico MI line length is in pixels, and it stores each RAW
+		 * sample in 2 bytes, so the stride in bytes is twice too big.
+		 */
+		if (rkisp1_is_pico(rkisp1) && v4l2_is_format_bayer(cap->pix.info))
+			y_llength = pixm->width;
+
+		rkisp1_write(rkisp1, RKISP1_CIF_MI_MP_Y_LLENGTH, y_llength);
 		rkisp1_write(rkisp1, RKISP1_CIF_MI_MP_Y_PIC_WIDTH, pixm->width);
 		rkisp1_write(rkisp1, RKISP1_CIF_MI_MP_Y_PIC_HEIGHT, pixm->height);
 		rkisp1_write(rkisp1, RKISP1_CIF_MI_MP_Y_PIC_SIZE,
@@ -568,7 +589,10 @@ static void rkisp1_mp_config(struct rkisp1_capture *cap)
 
 	reg = rkisp1_read(rkisp1, RKISP1_CIF_MI_CTRL);
 	reg &= ~RKISP1_MI_CTRL_MP_FMT_MASK;
-	reg |= cap->pix.cfg->write_format;
+	if (rkisp1_is_pico(rkisp1) && cap->pix.cfg->pico_write_format)
+		reg |= cap->pix.cfg->pico_write_format;
+	else
+		reg |= cap->pix.cfg->write_format;
 	rkisp1_write(rkisp1, RKISP1_CIF_MI_CTRL, reg);
 
 	reg = rkisp1_read(rkisp1, RKISP1_CIF_MI_CTRL);
@@ -683,8 +707,13 @@ static void rkisp1_mp_sp_stop(struct rkisp1_capture *cap)
 
 static bool rkisp1_mp_is_stopped(struct rkisp1_capture *cap)
 {
-	u32 en = RKISP1_CIF_MI_CTRL_SHD_MP_IN_ENABLED |
-		 RKISP1_CIF_MI_CTRL_SHD_RAW_OUT_ENABLED;
+	u32 en;
+
+	if (v4l2_is_format_bayer(cap->pix.info))
+		en = RKISP1_CIF_MI_CTRL_SHD_RAW_OUT_ENABLED;
+	else
+		en = RKISP1_CIF_MI_CTRL_SHD_MP_IN_ENABLED |
+		     RKISP1_CIF_MI_CTRL_SHD_MP_OUT_ENABLED;
 
 	return !(rkisp1_read(cap->rkisp1, RKISP1_CIF_MI_CTRL_SHD) & en);
 }
@@ -1682,7 +1711,9 @@ static int rkisp1_register_capture(struct rkisp1_capture *cap)
 	q->ops = &rkisp1_vb2_ops;
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->buf_struct_size = sizeof(struct rkisp1_buffer);
-	q->min_queued_buffers = RKISP1_MIN_BUFFERS_NEEDED;
+	q->min_queued_buffers = rkisp1_is_pico(cap->rkisp1) ?
+				RKISP1_PICO_MIN_BUFFERS_NEEDED :
+				RKISP1_MIN_BUFFERS_NEEDED;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->lock = &node->vlock;
 	q->dev = cap->rkisp1->dev;

@@ -187,6 +187,7 @@ struct rkisp1_info {
  * @lanes:		number of lanes
  * @mbus_type:		type of bus (currently only CSI2 is supported)
  * @mbus_flags:		media bus (V4L2_MBUS_*) flags
+ * @bus_width:		parallel port width from the ISP endpoint, 0 if unset
  * @sd:			a pointer to v4l2_subdev struct of the sensor
  * @pixel_rate_ctrl:	pixel rate of the sensor, used to initialize the phy
  * @port:		port number (0: MIPI, 1: Parallel)
@@ -198,6 +199,7 @@ struct rkisp1_sensor_async {
 	unsigned int lanes;
 	enum v4l2_mbus_type mbus_type;
 	unsigned int mbus_flags;
+	unsigned int bus_width;
 	struct v4l2_subdev *sd;
 	struct v4l2_ctrl *pixel_rate_ctrl;
 	unsigned int port;
