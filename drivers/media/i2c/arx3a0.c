@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/regulator/consumer.h>
 #include <linux/pm_runtime.h>
@@ -1052,6 +1053,26 @@ static int arx3a0_apply_exposure(struct arx3a0_dev *sensor, u32 lines)
 				lines);
 }
 
+/*
+ * ARX3A0_EXPOSURE_LINES is an integration time at the table line length.
+ * When the CPI has stretched the line, the same time takes fewer lines;
+ * the unscaled count would not fit the shortened frame and would be
+ * clamped to frame - 1, which does not integrate. Use the line length
+ * the sensor holds, not total_width, which set_fmt() fills from the
+ * blanking minimums without touching the sensor.
+ */
+static u32 arx3a0_stream_exposure(struct arx3a0_dev *sensor)
+{
+	u16 line;
+
+	if (arx3a0_read_reg(sensor, ARX3A0_REG_LINE_LENGTH_PCK, &line) ||
+	    line <= ARX3A0_LINE_LENGTH_RAW10)
+		return ARX3A0_EXPOSURE_LINES;
+
+	return div_u64((u64)ARX3A0_EXPOSURE_LINES * ARX3A0_LINE_LENGTH_RAW10,
+		       line);
+}
+
 static void arx3a0_limit_exposure_ctrl(struct arx3a0_dev *sensor)
 {
 	u16 max_exp = arx3a0_max_coarse_integration(sensor);
@@ -1473,6 +1494,7 @@ static int arx3a0_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct arx3a0_dev *sensor = to_arx3a0_dev(sd);
 	struct device *dev = &sensor->i2c_client->dev;
+	u32 def_exp;
 	u16 val;
 	int ret;
 
@@ -1493,16 +1515,18 @@ static int arx3a0_s_stream(struct v4l2_subdev *sd, int enable)
 		 */
 		arx3a0_sync_frame_length(sensor);
 		arx3a0_limit_exposure_ctrl(sensor);
+		def_exp = min_t(u32, arx3a0_stream_exposure(sensor),
+				arx3a0_max_coarse_integration(sensor));
 		if (sensor->ctrls.exposure) {
-			sensor->ctrls.exposure->val = ARX3A0_EXPOSURE_LINES;
-			sensor->ctrls.exposure->cur.val = ARX3A0_EXPOSURE_LINES;
+			sensor->ctrls.exposure->val = def_exp;
+			sensor->ctrls.exposure->cur.val = def_exp;
 		}
 		if (sensor->ctrls.analogue_gain) {
 			sensor->ctrls.analogue_gain->val = ARX3A0_ANA_GAIN_DEFAULT;
 			sensor->ctrls.analogue_gain->cur.val =
 				ARX3A0_ANA_GAIN_DEFAULT;
 		}
-		arx3a0_apply_exposure(sensor, ARX3A0_EXPOSURE_LINES);
+		arx3a0_apply_exposure(sensor, def_exp);
 		arx3a0_write_reg(sensor, ARX3A0_REG_ANALOG_GAIN,
 				 ARX3A0_ANA_GAIN_DEFAULT);
 	}
